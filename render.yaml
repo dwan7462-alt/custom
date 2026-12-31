@@ -1,0 +1,30 @@
+services:
+  - type: worker
+    name: sms-telegram-bot
+    runtime: python
+    plan: starter
+    buildCommand: pip install -r requirements.txt
+    startCommand: python main.py
+    envVars:
+      - key: BOT_TOKEN
+        sync: false
+      - key: SMS_USER
+        sync: false
+      - key: SMS_PASS
+        sync: false
+      - key: ALLOWED_IDS
+        sync: false
+      - key: SMS_URL
+        value: https://api.sms-gate.app/3rdparty/v1/message
+      - key: SMS_DAILY_LIMIT
+        value: "20"
+      - key: SMS_COOLDOWN_SECONDS
+        value: "10"
+      - key: NUMBER_COOLDOWN_SECONDS
+        value: "60"
+      - key: DB_PATH
+        value: /var/data/sms_bot.db
+    disk:
+      name: sms-bot-data
+      mountPath: /var/data
+      sizeGB: 1
