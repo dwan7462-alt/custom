@@ -1,8 +1,10 @@
+
 import os
 import re
 import time
 import sqlite3
 import logging
+from pathlib import Path
 
 import httpx
 from telegram import Update
@@ -16,66 +18,116 @@ from telegram.ext import (
     filters,
 )
 
-# ---------------- Configuration ----------------
+# ==========================================
+# CONFIGURATION
+# ==========================================
 
-BOT_TOKEN = os.environ["BOT_TOKEN"]
-SMS_USER = os.environ["SMS_USER"]
-SMS_PASS = os.environ["SMS_PASS"]
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+SMS_USER = os.getenv("SMS_USER", "").strip()
+SMS_PASS = os.getenv("SMS_PASS", "").strip()
 
-SMS_URL = os.environ.get(
+SMS_URL = os.getenv(
     "SMS_URL",
-    "https://api.sms-gate.app/3rdparty/v1/message",
-)
+    "https://api.sms-gate.app/3rdparty/v1/messages"
+).strip()
 
+# Only allow specified Telegram user IDs.
 ALLOWED_IDS = {
-    int(item.strip())
-    for item in os.environ.get("ALLOWED_IDS", "").split(",")
-    if item.strip()
+    int(x.strip())
+    for x in os.getenv("ALLOWED_IDS", "").split(",")
+    if x.strip().isdigit()
 }
 
-DAILY_LIMIT = int(os.environ.get("SMS_DAILY_LIMIT", "20"))
-COOLDOWN_SECONDS = int(os.environ.get("SMS_COOLDOWN_SECONDS", "10"))
-NUMBER_COOLDOWN_SECONDS = int(
-    os.environ.get("NUMBER_COOLDOWN_SECONDS", "60")
+DAILY_LIMIT = int(os.getenv("SMS_DAILY_LIMIT", "20"))
+COOLDOWN = int(os.getenv("SMS_COOLDOWN_SECONDS", "10"))
+NUMBER_COOLDOWN = int(
+    os.getenv("NUMBER_COOLDOWN_SECONDS", "60")
 )
+
 MAX_MESSAGE_LENGTH = 1000
-DB_PATH = os.environ.get("DB_PATH", "sms_bot.db")
+
+# Render Free Plan: temporary writable storage.
+DB_PATH = os.getenv("DB_PATH", "/tmp/sms_bot.db")
 
 NUMBER, MESSAGE = range(2)
 
 logging.basicConfig(
-    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(message)s",
+    level=logging.INFO
 )
-logger = logging.getLogger("sms_bot")
+
+logger = logging.getLogger(__name__)
 
 
-# ---------------- Telegram plain-text helpers ----------------
+# ==========================================
+# VALIDATE CONFIGURATION
+# ==========================================
+
+def validate_config():
+    missing = []
+
+    if not BOT_TOKEN:
+        missing.append("BOT_TOKEN")
+
+    if not SMS_USER:
+        missing.append("SMS_USER")
+
+    if not SMS_PASS:
+        missing.append("SMS_PASS")
+
+    if not ALLOWED_IDS:
+        missing.append("ALLOWED_IDS")
+
+    if missing:
+        raise RuntimeError(
+            "Missing Render Environment Variables: "
+            + ", ".join(missing)
+        )
+
+
+# ==========================================
+# TELEGRAM HELPERS
+# ==========================================
 
 async def reply_plain(message, text):
-    return await message.reply_text(str(text), parse_mode=None)
+    return await message.reply_text(
+        str(text),
+        parse_mode=None
+    )
 
 
 async def edit_plain(message, text):
-    return await message.edit_text(str(text), parse_mode=None)
+    return await message.edit_text(
+        str(text),
+        parse_mode=None
+    )
 
 
-# ---------------- Database and rate limits ----------------
+# ==========================================
+# DATABASE
+# ==========================================
 
 def init_db():
-    db_dir = os.path.dirname(os.path.abspath(DB_PATH))
-    os.makedirs(db_dir, exist_ok=True)
+    db_path = Path(DB_PATH)
 
-    with sqlite3.connect(DB_PATH, timeout=15) as db:
+    if db_path.parent != Path("."):
+        db_path.parent.mkdir(
+            parents=True,
+            exist_ok=True
+        )
+
+    with sqlite3.connect(DB_PATH, timeout=10) as db:
+
         db.execute("""
             CREATE TABLE IF NOT EXISTS sms_usage (
                 user_id INTEGER NOT NULL,
                 day TEXT NOT NULL,
                 count INTEGER NOT NULL DEFAULT 0,
                 last_sent REAL NOT NULL DEFAULT 0,
-                PRIMARY KEY (user_id, day)
+                PRIMARY KEY(user_id, day)
             )
         """)
+
         db.execute("""
             CREATE TABLE IF NOT EXISTS number_usage (
                 phone TEXT PRIMARY KEY,
@@ -83,73 +135,105 @@ def init_db():
             )
         """)
 
+        db.commit()
 
-def reserve_sms(user_id: int, phone: str):
+
+def reserve_sms(user_id, phone):
+
     now = time.time()
     day = time.strftime("%Y-%m-%d", time.gmtime())
 
     try:
-        with sqlite3.connect(DB_PATH, timeout=15) as db:
+        with sqlite3.connect(DB_PATH, timeout=10) as db:
+
             db.execute("BEGIN IMMEDIATE")
 
             row = db.execute(
-                "SELECT count, last_sent FROM sms_usage WHERE user_id=? AND day=?",
-                (user_id, day),
+                """
+                SELECT count, last_sent
+                FROM sms_usage
+                WHERE user_id=? AND day=?
+                """,
+                (user_id, day)
             ).fetchone()
+
             count, last_sent = row if row else (0, 0)
 
             if DAILY_LIMIT > 0 and count >= DAILY_LIMIT:
-                db.rollback()
                 return False, "আজকের SMS limit শেষ।"
 
-            remaining = COOLDOWN_SECONDS - (now - last_sent)
+            remaining = COOLDOWN - (now - last_sent)
+
             if remaining > 0:
-                db.rollback()
-                return False, f"আরও {int(remaining) + 1} সেকেন্ড অপেক্ষা করো।"
+                return False, (
+                    f"আবার SMS পাঠাতে "
+                    f"{int(remaining) + 1} সেকেন্ড অপেক্ষা করো।"
+                )
 
             row = db.execute(
-                "SELECT last_sent FROM number_usage WHERE phone=?",
-                (phone,),
+                """
+                SELECT last_sent
+                FROM number_usage
+                WHERE phone=?
+                """,
+                (phone,)
             ).fetchone()
+
             if row:
-                remaining = NUMBER_COOLDOWN_SECONDS - (now - row[0])
+                remaining = NUMBER_COOLDOWN - (now - row[0])
+
                 if remaining > 0:
-                    db.rollback()
                     return False, (
-                        f"এই নম্বরে আবার পাঠাতে {int(remaining) + 1} "
-                        "সেকেন্ড অপেক্ষা করো।"
+                        f"এই নম্বরে আবার পাঠাতে "
+                        f"{int(remaining) + 1} সেকেন্ড অপেক্ষা করো।"
                     )
 
             db.execute("""
-                INSERT INTO sms_usage (user_id, day, count, last_sent)
+                INSERT INTO sms_usage
+                (user_id, day, count, last_sent)
                 VALUES (?, ?, 1, ?)
                 ON CONFLICT(user_id, day)
-                DO UPDATE SET count=count+1, last_sent=excluded.last_sent
+                DO UPDATE SET
+                    count=count+1,
+                    last_sent=excluded.last_sent
             """, (user_id, day, now))
 
             db.execute("""
-                INSERT INTO number_usage (phone, last_sent)
+                INSERT INTO number_usage
+                (phone, last_sent)
                 VALUES (?, ?)
                 ON CONFLICT(phone)
                 DO UPDATE SET last_sent=excluded.last_sent
             """, (phone, now))
 
             db.commit()
+
         return True, None
 
     except sqlite3.Error:
         logger.exception("Database error")
-        return False, "Database Error হয়েছে। পরে চেষ্টা করো।"
+        return False, "Database error হয়েছে।"
 
 
-# ---------------- Access control and phone validation ----------------
+# ==========================================
+# ACCESS CONTROL
+# ==========================================
 
-def allowed(update: Update) -> bool:
+def allowed(update: Update):
+
     user = update.effective_user
-    return bool(user and (not ALLOWED_IDS or user.id in ALLOWED_IDS))
+
+    return bool(
+        user and user.id in ALLOWED_IDS
+    )
 
 
-def normalize(raw: str):
+# ==========================================
+# PHONE NUMBER VALIDATION
+# ==========================================
+
+def normalize(raw):
+
     if not raw:
         return None
 
@@ -157,10 +241,13 @@ def normalize(raw: str):
 
     if digits.startswith("880") and len(digits) == 13:
         local = digits[3:]
+
     elif digits.startswith("0") and len(digits) == 11:
         local = digits[1:]
+
     elif len(digits) == 10:
         local = digits
+
     else:
         return None
 
@@ -170,205 +257,320 @@ def normalize(raw: str):
     return "+880" + local
 
 
-# ---------------- SMS Gateway ----------------
+# ==========================================
+# SMS GATEWAY API
+# ==========================================
 
-async def sms_send(number: str, message: str):
+async def sms_send(number, message):
+
     async with httpx.AsyncClient(
-        timeout=httpx.Timeout(30, connect=10),
-        follow_redirects=False,
+        timeout=httpx.Timeout(30, connect=10)
     ) as client:
+
         response = await client.post(
             SMS_URL,
             auth=(SMS_USER, SMS_PASS),
             json={
-                "textMessage": {"text": message},
-                "phoneNumbers": [number],
-            },
+                "textMessage": {
+                    "text": message
+                },
+                "phoneNumbers": [number]
+            }
         )
+
         response.raise_for_status()
 
         try:
             data = response.json()
         except ValueError:
-            data = {"response": response.text[:300]}
+            data = {
+                "response": response.text[:300]
+            }
 
         if not isinstance(data, dict):
-            data = {"response": str(data)[:300]}
+            data = {
+                "response": str(data)[:300]
+            }
 
         return response.status_code, data
 
 
-async def do_send(update: Update, number: str, message: str):
+# ==========================================
+# SEND SMS
+# ==========================================
+
+async def do_send(update, number, message):
+
     user_id = update.effective_user.id
+
     ok, error = reserve_sms(user_id, number)
 
     if not ok:
-        await reply_plain(update.message, f"SMS পাঠানো হয়নি!\n{error}")
+        await reply_plain(
+            update.message,
+            f"SMS পাঠানো হয়নি!\n{error}"
+        )
         return
 
-    wait_message = await reply_plain(update.message, "SMS পাঠানো হচ্ছে...")
+    wait = await reply_plain(
+        update.message,
+        "SMS পাঠানো হচ্ছে..."
+    )
 
     try:
-        status, result = await sms_send(number, message)
+
+        status, result = await sms_send(
+            number,
+            message
+        )
+
         gateway_id = result.get("id", "-")
 
         await edit_plain(
-            wait_message,
+            wait,
             "Gateway SMS Request গ্রহণ করেছে।\n\n"
             f"প্রাপক: {number}\n"
-            f"মেসেজ: {message}\n"
             f"Gateway ID: {gateway_id}\n"
             f"HTTP Status: {status}\n\n"
-            "এটি Gateway request গ্রহণের তথ্য; ফোনে delivery নিশ্চিত করতে "
-            "Gateway-এর delivery report দেখো।",
+            "Delivery নিশ্চিত করতে Gateway Report দেখো।"
         )
 
-    except httpx.HTTPStatusError as exc:
-        status = exc.response.status_code
+    except httpx.HTTPStatusError as e:
+
+        status = e.response.status_code
+
         hints = {
-            400: "Request format যাচাই করো।",
-            401: "SMS Gateway username/password যাচাই করো।",
-            403: "API permission নেই।",
-            429: "Gateway rate limit অতিক্রম হয়েছে।",
-            503: "Gateway সাময়িকভাবে unavailable।",
+            400: "Request Format যাচাই করো।",
+            401: "Username অথবা Password ভুল।",
+            403: "API Permission নেই।",
+            429: "Gateway Rate Limit অতিক্রম হয়েছে।",
+            503: "Gateway সাময়িকভাবে unavailable।"
         }
+
         await edit_plain(
-            wait_message,
+            wait,
             f"SMS ব্যর্থ!\nHTTP {status}\n"
             f"{hints.get(status, 'API Error হয়েছে।')}\n"
-            f"{exc.response.text[:300]}",
+            f"{e.response.text[:300]}"
         )
 
     except httpx.TimeoutException:
+
         await edit_plain(
-            wait_message,
-            "API Timeout হয়েছে। SMS পৌঁছেছে কি না Gateway report-এ যাচাই "
-            "না করে আবার পাঠিও না।",
+            wait,
+            "API Timeout হয়েছে। SMS পৌঁছেছে কি না "
+            "যাচাই না করে পুনরায় পাঠিও না।"
         )
 
-    except httpx.RequestError as exc:
-        logger.warning("SMS connection error: %s", type(exc).__name__)
+    except httpx.RequestError as e:
+
+        logger.warning(
+            "Connection error: %s",
+            type(e).__name__
+        )
+
         await edit_plain(
-            wait_message,
-            "SMS Gateway connection error। Internet এবং API URL যাচাই করো।",
+            wait,
+            "SMS Gateway Connection Error!\n"
+            "Internet এবং API URL যাচাই করো।"
         )
 
     except Exception:
+
         logger.exception("Unexpected SMS error")
+
         await edit_plain(
-            wait_message,
-            "Unexpected error হয়েছে। Server log যাচাই করো।",
+            wait,
+            "Unexpected Error হয়েছে। Server Log দেখো।"
         )
 
 
-# ---------------- Telegram commands ----------------
+# ==========================================
+# START COMMAND
+# ==========================================
 
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def start(update, ctx):
+
     if not allowed(update):
-        await reply_plain(update.message, "তুমি অনুমোদিত নও।")
+        await reply_plain(
+            update.message,
+            "তুমি অনুমোদিত নও।"
+        )
         return ConversationHandler.END
 
-    context.user_data.clear()
+    ctx.user_data.clear()
+
     await reply_plain(
         update.message,
         "SMS SENDER BOT\n\n"
         "যে বাংলাদেশি নম্বরে SMS পাঠাতে চাও সেটি লেখো।\n\n"
-        "উদাহরণ:\n01712345678\n+8801712345678\n\n"
-        "বাতিল করতে /cancel",
+        "উদাহরণ:\n"
+        "01712345678\n"
+        "+8801712345678\n\n"
+        "বাতিল করতে /cancel"
     )
+
     return NUMBER
 
 
-async def got_number(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    number = normalize(update.message.text or "")
+# ==========================================
+# GET NUMBER
+# ==========================================
+
+async def got_number(update, ctx):
+
+    number = normalize(update.message.text)
+
     if not number:
         await reply_plain(
             update.message,
-            "ভুল নম্বর! সঠিক বাংলাদেশি নম্বর লেখো, যেমন 01712345678।",
+            "ভুল নম্বর!\n"
+            "সঠিক নম্বর লেখো। যেমন 01712345678"
         )
         return NUMBER
 
-    context.user_data["number"] = number
-    await reply_plain(update.message, f"প্রাপক: {number}\n\nএখন SMS মেসেজ লেখো।")
+    ctx.user_data["number"] = number
+
+    await reply_plain(
+        update.message,
+        f"প্রাপক: {number}\n\n"
+        "এখন SMS মেসেজ লেখো।"
+    )
+
     return MESSAGE
 
 
-async def got_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    number = context.user_data.get("number")
+# ==========================================
+# GET MESSAGE
+# ==========================================
+
+async def got_message(update, ctx):
+
+    number = ctx.user_data.get("number")
     message = (update.message.text or "").strip()
 
     if not number:
-        await reply_plain(update.message, "নম্বর পাওয়া যায়নি। /start দিয়ে আবার শুরু করো।")
+        await reply_plain(
+            update.message,
+            "নম্বর পাওয়া যায়নি। /start দাও।"
+        )
         return ConversationHandler.END
 
     if not message:
-        await reply_plain(update.message, "খালি মেসেজ পাঠানো যাবে না।")
+        await reply_plain(
+            update.message,
+            "খালি মেসেজ পাঠানো যাবে না।"
+        )
         return MESSAGE
 
     if len(message) > MAX_MESSAGE_LENGTH:
         await reply_plain(
             update.message,
-            f"সর্বোচ্চ {MAX_MESSAGE_LENGTH} অক্ষর লেখা যাবে।",
+            f"সর্বোচ্চ {MAX_MESSAGE_LENGTH} অক্ষর লেখা যাবে।"
         )
         return MESSAGE
 
-    await do_send(update, number, message)
-    context.user_data.clear()
+    await do_send(
+        update,
+        number,
+        message
+    )
+
+    ctx.user_data.clear()
+
     return ConversationHandler.END
 
 
-async def quick(update: Update, context: ContextTypes.DEFAULT_TYPE):
+# ==========================================
+# QUICK SMS COMMAND
+# ==========================================
+
+async def quick(update, ctx):
+
     if not allowed(update):
-        await reply_plain(update.message, "তুমি অনুমোদিত নও।")
+        await reply_plain(
+            update.message,
+            "তুমি অনুমোদিত নও।"
+        )
         return
 
-    parts = (update.message.text or "").split(maxsplit=2)
+    parts = update.message.text.split(maxsplit=2)
+
     if len(parts) < 3:
-        await reply_plain(update.message, "ব্যবহার: /sms 01712345678 তোমার মেসেজ")
+        await reply_plain(
+            update.message,
+            "ব্যবহার:\n/sms 01712345678 Hello"
+        )
         return
 
     number = normalize(parts[1])
     message = parts[2].strip()
 
     if not number:
-        await reply_plain(update.message, "ভুল বাংলাদেশি নম্বর।")
+        await reply_plain(
+            update.message,
+            "ভুল বাংলাদেশি নম্বর।"
+        )
         return
 
     if not message or len(message) > MAX_MESSAGE_LENGTH:
         await reply_plain(
             update.message,
-            f"মেসেজ 1 থেকে {MAX_MESSAGE_LENGTH} অক্ষরের মধ্যে হতে হবে।",
+            "মেসেজের দৈর্ঘ্য সঠিক নয়।"
         )
         return
 
-    await do_send(update, number, message)
+    await do_send(
+        update,
+        number,
+        message
+    )
 
 
-async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    context.user_data.clear()
-    await reply_plain(update.message, "বাতিল করা হয়েছে। আবার শুরু করতে /start")
+# ==========================================
+# CANCEL COMMAND
+# ==========================================
+
+async def cancel(update, ctx):
+
+    ctx.user_data.clear()
+
+    await reply_plain(
+        update.message,
+        "বাতিল করা হয়েছে।\n"
+        "আবার শুরু করতে /start"
+    )
+
     return ConversationHandler.END
 
 
-async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
-    if context.error:
+# ==========================================
+# ERROR HANDLER
+# ==========================================
+
+async def error_handler(update, ctx):
+
+    error = ctx.error
+
+    if error:
         logger.error(
             "Telegram handler error: %s",
-            type(context.error).__name__,
+            type(error).__name__,
             exc_info=(
-                type(context.error),
-                context.error,
-                context.error.__traceback__,
-            ),
+                type(error),
+                error,
+                error.__traceback__
+            )
         )
 
 
-# ---------------- Start application ----------------
+# ==========================================
+# MAIN
+# ==========================================
 
 def main():
-    if not BOT_TOKEN or not SMS_USER or not SMS_PASS:
-        raise RuntimeError("BOT_TOKEN, SMS_USER এবং SMS_PASS সেট করতে হবে।")
 
+    validate_config()
     init_db()
 
     app = (
@@ -380,24 +582,45 @@ def main():
     )
 
     conversation = ConversationHandler(
-        entry_points=[CommandHandler("start", start)],
+
+        entry_points=[
+            CommandHandler("start", start)
+        ],
+
         states={
+
             NUMBER: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND, got_number)
+                MessageHandler(
+                    filters.TEXT & ~filters.COMMAND,
+                    got_number
+                )
             ],
+
             MESSAGE: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND, got_message)
-            ],
+                MessageHandler(
+                    filters.TEXT & ~filters.COMMAND,
+                    got_message
+                )
+            ]
         },
-        fallbacks=[CommandHandler("cancel", cancel)],
-        allow_reentry=True,
+
+        fallbacks=[
+            CommandHandler("cancel", cancel)
+        ],
+
+        allow_reentry=True
     )
 
     app.add_handler(conversation)
     app.add_handler(CommandHandler("sms", quick))
     app.add_error_handler(error_handler)
 
-    logger.info("SMS bot starting; endpoint=%s", SMS_URL)
+    print("================================")
+    print("       SMS BOT STARTED")
+    print("================================")
+    print("SMS URL:", SMS_URL)
+    print("Database:", DB_PATH)
+
     app.run_polling()
 
 
